@@ -1,15 +1,19 @@
 blueprint:
   name: Anker - Power Flow Controller
   description: >
-    Version 2.4.1
+    Version 3.0.0
 
-    Intelligenter Zero-Feed-In-Controller für die Anker SOLIX Solarbank AC.
+    Intelligenter Zero-Feed-In-Controller für die Anker SOLIX Solarbank AC
+    mit SOC-basierter Batterieschutzlogik.
 
     Der Controller regelt die Lade- und Entladeleistung dynamisch, um den
     Netzbezug bzw. die Netzeinspeisung möglichst nahe am Zielwert zu halten.
     Eine Zustandsmaschine mit Leistungsrampen und Umschaltverzögerungen
-    verhindert unnötiges Pendeln zwischen Laden und Entladen und sorgt für
-    ein stabiles und schonendes Regelverhalten.
+    verhindert unnötiges Pendeln zwischen Laden und Entladen.
+
+    SOC-Limits werden automatisch von der Solarbank gelesen und können
+    optional überschrieben werden. Bei Annäherung an die SOC-Grenzen wird
+    die Leistung sanft reduziert, um harte Stopps zu vermeiden.
 
   domain: automation
 
@@ -65,6 +69,69 @@ blueprint:
         entity:
           domain: input_boolean
 
+    soc_sensor:
+      name: Batterie SOC
+      description: >
+        Sensor für den Batterieladezustand (State of Charge) in Prozent.
+      selector:
+        entity:
+          domain: sensor
+          device_class: battery
+
+    max_soc_entity:
+      name: Ladeobergrenze (Anker)
+      description: >
+        Number-Entität der Solarbank für die Ladeobergrenze (SOC Max).
+        Wird automatisch ausgelesen, kann aber durch "Override Max SOC"
+        überschrieben werden.
+      selector:
+        entity:
+          domain: number
+
+    min_soc_entity:
+      name: Entladegrenze (Anker)
+      description: >
+        Number-Entität der Solarbank für die Entladegrenze (SOC Min).
+        Wird automatisch ausgelesen, kann aber durch "Override Min SOC"
+        überschrieben werden.
+      selector:
+        entity:
+          domain: number
+
+    battery_capacity_entity:
+      name: Batteriekapazitaet
+      description: >
+        Sensor für die tatsächliche Batteriekapazität in kWh.
+      selector:
+        entity:
+          domain: sensor
+
+    override_max_soc:
+      name: Override Max SOC
+      description: >
+        Eigener Maximalwert für den SOC (0% = Anker-Wert nutzen).
+        Überschreibt den automatisch ausgelesenen Wert.
+      default: 0
+      selector:
+        number:
+          min: 0
+          max: 100
+          step: 1
+          unit_of_measurement: "%"
+
+    override_min_soc:
+      name: Override Min SOC
+      description: >
+        Eigener Minimalwert für den SOC (0% = Anker-Wert nutzen).
+        Überschreibt den automatisch ausgelesenen Wert.
+      default: 0
+      selector:
+        number:
+          min: 0
+          max: 100
+          step: 1
+          unit_of_measurement: "%"
+
     target_charge:
       name: Zielwert Laden
       description: >
@@ -105,7 +172,7 @@ blueprint:
           unit_of_measurement: W
 
     switch_delay:
-      name: Umschaltverzögerung
+      name: Umschaltverzoegerung
       description: >
         Wartezeit nach Erreichen der Mindestleistung, bevor tatsächlich
         zwischen Laden und Entladen umgeschaltet wird.
@@ -183,15 +250,70 @@ mode: restart
 trigger:
   - platform: state
     entity_id: !input grid_sensor
+  - platform: state
+    entity_id: !input soc_sensor
 
 variables:
   grid_sensor: !input grid_sensor
   mode_select: !input power_mode
   power_number: !input power_limit
+  _soc_entity: !input soc_sensor
+  _max_soc_entity: !input max_soc_entity
+  _min_soc_entity: !input min_soc_entity
+  _battery_capacity_entity: !input battery_capacity_entity
 
   grid: "{{ states(grid_sensor) | float(0) }}"
   mode: "{{ states(mode_select) }}"
   power: "{{ states(power_number) | float(100) }}"
+  soc: "{{ states(_soc_entity) | float(50) }}"
+
+  # SOC-Limits: Override oder Anker-Wert
+  max_soc: >
+    {% set override = override_max_soc | float(0) %}
+    {% if override > 0 %}
+      {{ override }}
+    {% else %}
+      {{ states(_max_soc_entity) | float(95) }}
+    {% endif %}
+
+  min_soc: >
+    {% set override = override_min_soc | float(0) %}
+    {% if override > 0 %}
+      {{ override }}
+    {% else %}
+      {{ states(_min_soc_entity) | float(10) }}
+    {% endif %}
+
+  battery_capacity: "{{ states(_battery_capacity_entity) | float(2.996) }}"
+
+  # SOC-Skalierungsfaktoren (sanftes Reduzieren)
+  # Laden: volle Leistung unterhalb von (max_soc - 15%)
+  # Entladen: volle Leistung oberhalb von (min_soc + 15%)
+  soc_charge_factor: >
+    {% set s = soc | float(50) %}
+    {% set mx = max_soc | float(95) %}
+    {% if s >= mx %}
+      0
+    {% elif s >= (mx - 5) %}
+      0.3
+    {% elif s >= (mx - 15) %}
+      0.7
+    {% else %}
+      1
+    {% endif %}
+
+  soc_discharge_factor: >
+    {% set s = soc | float(50) %}
+    {% set mn = min_soc | float(10) %}
+    {% if s <= mn %}
+      0
+    {% elif s <= (mn + 5) %}
+      0.3
+    {% elif s <= (mn + 15) %}
+      0.7
+    {% else %}
+      1
+    {% endif %}
 
   target_charge: !input target_charge
   target_discharge: !input target_discharge
@@ -282,7 +404,61 @@ action:
       - service: logbook.log
         data:
           name: SOLIX Controller
-          message: "Grid={{ grid }}W | Mode={{ mode }} | Power={{ power }}W | Error={{ error }}W | Step={{ step }}W"
+          message: >
+            Grid={{ grid }}W | Mode={{ mode }} | Power={{ power }}W |
+            SOC={{ soc }}% ({{ min_soc }}-{{ max_soc }}%) |
+            Error={{ error }}W | Step={{ step }}W
+
+  # ==========================================================
+  # SOC-GATE: Sanftes Reduzieren bei Annäherung an Limits
+  # ==========================================================
+  - alias: SOC_GATE_CHARGE
+    if:
+      - condition: template
+        value_template: >
+          {{ mode == 'charge'
+             and (soc | float(50)) >= (max_soc | float(95)) }}
+    then:
+      # SOC erreicht Maximum -> Ladung stoppen
+      - service: number.set_value
+        target:
+          entity_id: !input power_limit
+        data:
+          value: 0
+      - if:
+          - condition: state
+            entity_id: !input helper_debug
+            state: "on"
+        then:
+          - service: logbook.log
+            data:
+              name: SOLIX
+              message: "SOC GATE: Ladung gestoppt (SOC={{ soc }}% >= Max={{ max_soc }}%)"
+      - stop: "SOC Maximum erreicht"
+
+  - alias: SOC_GATE_DISCHARGE
+    if:
+      - condition: template
+        value_template: >
+          {{ mode == 'discharge'
+             and (soc | float(50)) <= (min_soc | float(10)) }}
+    then:
+      # SOC erreicht Minimum -> Entladung stoppen
+      - service: number.set_value
+        target:
+          entity_id: !input power_limit
+        data:
+          value: 0
+      - if:
+          - condition: state
+            entity_id: !input helper_debug
+            state: "on"
+        then:
+          - service: logbook.log
+            data:
+              name: SOLIX
+              message: "SOC GATE: Entladung gestoppt (SOC={{ soc }}% <= Min={{ min_soc }}%)"
+      - stop: "SOC Minimum erreicht"
 
   # ==========================================================
   # HAUPTREGELUNG: State Machine
@@ -299,7 +475,6 @@ action:
               {{ states(_helper_state) == 'CHARGE' }}
         sequence:
           # Zu viel Bezug? -> REDUCE_CHARGE
-          # Nur bei Import wechseln (Einspeisung beim Laden ist gut!)
           - if:
               - condition: template
                 value_template: "{{ grid | float(0) > switch_threshold | float(0) }}"
@@ -330,7 +505,7 @@ action:
             then:
               - stop: "Im Zielbereich"
 
-          # Dynamischer Regler
+          # Dynamischer Regler mit SOC-Skalierung
           - variables:
               direction: >
                 {% if error | float(0) > 0 %}
@@ -338,17 +513,26 @@ action:
                 {% else %}
                   -1
                 {% endif %}
+              soc_factor: "{{ soc_charge_factor | float(1) }}"
+              effective_max: >
+                {% set m = (max_power | float(0)) * (soc_charge_factor | float(1)) %}
+                {% if m < min_power | float(0) %}
+                  {{ min_power }}
+                {% else %}
+                  {{ m | round(0) }}
+                {% endif %}
               new_power: >
                 {% set p = (power | float(0)) + (direction | int(0) * (step | int(0))) %}
-                {% if p > max_power | float(0) %}
-                  {{ max_power }}
+                {% set eff_max = effective_max | float(max_power) %}
+                {% if p > eff_max %}
+                  {{ eff_max | round(0) }}
                 {% elif p < min_power | float(0) %}
                   {{ min_power }}
                 {% else %}
                   {{ p | round(0) }}
                 {% endif %}
 
-          # Leistung aendern (immer schreiben wenn sich was ändert)
+          # Leistung aendern
           - if:
               - condition: template
                 value_template: >
@@ -367,7 +551,10 @@ action:
                   - service: logbook.log
                     data:
                       name: SOLIX
-                      message: "CHARGE {{ power }}W -> {{ new_power }}W (Grid={{ grid }}W)"
+                      message: >
+                        CHARGE {{ power }}W -> {{ new_power }}W
+                        (Grid={{ grid }}W | SOC={{ soc }}%
+                        Factor={{ soc_charge_factor }})
 
       # ------------------------------------------------------
       # STATE: REDUCE_CHARGE
@@ -405,6 +592,7 @@ action:
                         WAIT_DISCHARGE gestartet.
                         Grid={{ grid }}W |
                         Power={{ power }}W |
+                        SOC={{ soc }}% |
                         Warte {{ switch_delay }}s bis zur Umschaltentscheidung.
               - stop: "Minimum erreicht"
 
@@ -458,6 +646,29 @@ action:
             then:
               - stop: "Wartezeit laeuft noch"
 
+          # SOC-Limit prüfen: Nicht zu DISCHARGE wenn SOC >= max
+          - if:
+              - condition: template
+                value_template: >
+                  {{ (soc | float(50)) >= (max_soc | float(95)) }}
+            then:
+              - service: input_select.select_option
+                target:
+                  entity_id: !input helper_state
+                data:
+                  option: CHARGE
+              - if:
+                  - condition: state
+                    entity_id: !input helper_debug
+                    state: "on"
+                then:
+                  - service: logbook.log
+                    data:
+                      name: SOLIX
+                      message: >
+                        WAIT_DISCHARGE -> CHARGE (SOC {{ soc }}% >= Max {{ max_soc }}%)
+              - stop: "SOC Max - bleibe beim Laden"
+
           # Noch Netzbezug? -> DISCHARGE
           - if:
               - condition: template
@@ -486,7 +697,7 @@ action:
                   - service: logbook.log
                     data:
                       name: SOLIX
-                      message: "WAIT_DISCHARGE -> DISCHARGE"
+                      message: "WAIT_DISCHARGE -> DISCHARGE (SOC={{ soc }}%)"
               - stop: "Entladung gestartet"
 
             else:
@@ -517,7 +728,6 @@ action:
               {{ states(_helper_state) == 'DISCHARGE' }}
         sequence:
           # Zu viel Einspeisung? -> REDUCE_DISCHARGE
-          # Nur bei Export wechseln (Bezug beim Entladen ist gut!)
           - if:
               - condition: template
                 value_template: "{{ grid | float(0) < (-1 * (switch_threshold | float(0))) }}"
@@ -548,7 +758,7 @@ action:
             then:
               - stop: "Im Zielbereich"
 
-          # Dynamischer Regler
+          # Dynamischer Regler mit SOC-Skalierung
           - variables:
               direction: >
                 {% if error | float(0) > 0 %}
@@ -556,17 +766,26 @@ action:
                 {% else %}
                   -1
                 {% endif %}
+              soc_factor: "{{ soc_discharge_factor | float(1) }}"
+              effective_max: >
+                {% set m = (max_power | float(0)) * (soc_discharge_factor | float(1)) %}
+                {% if m < min_power | float(0) %}
+                  {{ min_power }}
+                {% else %}
+                  {{ m | round(0) }}
+                {% endif %}
               new_power: >
                 {% set p = (power | float(0)) + (direction | int(0) * (step | int(0))) %}
-                {% if p > max_power | float(0) %}
-                  {{ max_power }}
+                {% set eff_max = effective_max | float(max_power) %}
+                {% if p > eff_max %}
+                  {{ eff_max | round(0) }}
                 {% elif p < min_power | float(0) %}
                   {{ min_power }}
                 {% else %}
                   {{ p | round(0) }}
                 {% endif %}
 
-          # Leistung aendern (immer schreiben wenn sich was ändert)
+          # Leistung aendern
           - if:
               - condition: template
                 value_template: >
@@ -585,7 +804,10 @@ action:
                   - service: logbook.log
                     data:
                       name: SOLIX
-                      message: "DISCHARGE {{ power }}W -> {{ new_power }}W (Grid={{ grid }}W)"
+                      message: >
+                        DISCHARGE {{ power }}W -> {{ new_power }}W
+                        (Grid={{ grid }}W | SOC={{ soc }}%
+                        Factor={{ soc_discharge_factor }})
 
       # ------------------------------------------------------
       # STATE: REDUCE_DISCHARGE
@@ -672,6 +894,29 @@ action:
             then:
               - stop: "Wartezeit laeuft noch"
 
+          # SOC-Limit prüfen: Nicht zu CHARGE wenn SOC <= min
+          - if:
+              - condition: template
+                value_template: >
+                  {{ (soc | float(50)) <= (min_soc | float(10)) }}
+            then:
+              - service: input_select.select_option
+                target:
+                  entity_id: !input helper_state
+                data:
+                  option: DISCHARGE
+              - if:
+                  - condition: state
+                    entity_id: !input helper_debug
+                    state: "on"
+                then:
+                  - service: logbook.log
+                    data:
+                      name: SOLIX
+                      message: >
+                        WAIT_CHARGE -> DISCHARGE (SOC {{ soc }}% <= Min {{ min_soc }}%)
+              - stop: "SOC Min - bleibe beim Entladen"
+
           # Noch Einspeisung? -> CHARGE
           - if:
               - condition: template
@@ -700,7 +945,7 @@ action:
                   - service: logbook.log
                     data:
                       name: SOLIX
-                      message: "WAIT_CHARGE -> CHARGE"
+                      message: "WAIT_CHARGE -> CHARGE (SOC={{ soc }}%)"
               - stop: "Ladung gestartet"
 
             else:
