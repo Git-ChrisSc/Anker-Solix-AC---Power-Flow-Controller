@@ -1,1 +1,736 @@
+blueprint:
+  name: Anker - Power Flow Controller
+  description: >
+    Version 2.4.1
 
+    Intelligenter Zero-Feed-In-Controller für die Anker SOLIX Solarbank AC.
+
+    Der Controller regelt die Lade- und Entladeleistung dynamisch, um den
+    Netzbezug bzw. die Netzeinspeisung möglichst nahe am Zielwert zu halten.
+    Eine Zustandsmaschine mit Leistungsrampen und Umschaltverzögerungen
+    verhindert unnötiges Pendeln zwischen Laden und Entladen und sorgt für
+    ein stabiles und schonendes Regelverhalten.
+
+  domain: automation
+
+  input:
+
+    grid_sensor:
+      name: Netzleistung
+      description: >
+        Sensor für Netzbezug (+) und Netzeinspeisung (-).
+      selector:
+        entity:
+          domain: sensor
+
+    power_mode:
+      name: Leistungsfluss
+      description: >
+        Select-Entität der Solarbank (Lade- / Entlademodus).
+      selector:
+        entity:
+          domain: select
+
+    power_limit:
+      name: Leistung einstellen
+      description: >
+        Number-Entität der Solarbank für Lade-/Entladeleistung.
+      selector:
+        entity:
+          domain: number
+
+    helper_state:
+      name: Controller-Zustand
+      description: >
+        Input-Select Helper für den internen Zustand.
+        Optionen: CHARGE / REDUCE_CHARGE / WAIT_DISCHARGE /
+        DISCHARGE / REDUCE_DISCHARGE / WAIT_CHARGE
+      selector:
+        entity:
+          domain: input_select
+
+    helper_since:
+      name: Zeitstempel
+      description: >
+        Input-Datetime Helper für den Zeitpunkt des letzten Zustandswechsels.
+      selector:
+        entity:
+          domain: input_datetime
+
+    helper_debug:
+      name: Debug Helper
+      description: >
+        Input-Boolean Helper zum Aktivieren/Deaktivieren der Debug-Ausgaben.
+      selector:
+        entity:
+          domain: input_boolean
+
+    target_charge:
+      name: Zielwert Laden
+      description: >
+        Gewünschte Netzleistung während des Ladens.
+        Ein kleiner negativer Wert (z. B. -20 W) verhindert unnötiges Pendeln.
+      default: -20
+      selector:
+        number:
+          min: -300
+          max: 0
+          step: 5
+          unit_of_measurement: W
+
+    target_discharge:
+      name: Zielwert Entladen
+      description: >
+        Gewünschte Netzleistung während des Entladens.
+        Ein kleiner positiver Wert (z. B. 20 W) verhindert versehentliche Einspeisung.
+      default: 20
+      selector:
+        number:
+          min: 0
+          max: 300
+          step: 5
+          unit_of_measurement: W
+
+    switch_threshold:
+      name: Umschaltschwelle
+      description: >
+        Netzleistung, ab der ein Wechsel zwischen Laden und Entladen vorbereitet wird.
+        Kleinere Abweichungen werden nur durch Nachregeln der Leistung ausgeglichen.
+      default: 300
+      selector:
+        number:
+          min: 50
+          max: 1500
+          step: 25
+          unit_of_measurement: W
+
+    switch_delay:
+      name: Umschaltverzögerung
+      description: >
+        Wartezeit nach Erreichen der Mindestleistung, bevor tatsächlich
+        zwischen Laden und Entladen umgeschaltet wird.
+      default: 20
+      selector:
+        number:
+          min: 5
+          max: 120
+          step: 1
+          unit_of_measurement: s
+
+    min_power:
+      name: Minimalleistung
+      description: >
+        Kleinste zulässige Lade- bzw. Entladeleistung der Solarbank.
+        Diese Leistung wird auch als Startwert nach einem Richtungswechsel verwendet.
+      default: 100
+      selector:
+        number:
+          min: 0
+          max: 500
+          step: 10
+          unit_of_measurement: W
+
+    max_power:
+      name: Maximalleistung
+      description: >
+        Maximale Lade- bzw. Entladeleistung der Solarbank.
+        Der Regler überschreitet diesen Wert niemals.
+      default: 1500
+      selector:
+        number:
+          min: 500
+          max: 3000
+          step: 50
+          unit_of_measurement: W
+
+    deadband:
+      name: Totzone
+      description: >
+        Bereich um den Zielwert, in dem keine Leistungsänderung erfolgt.
+        Verhindert ständiges Nachregeln bei kleinen Messschwankungen.
+      default: 20
+      selector:
+        number:
+          min: 5
+          max: 200
+          step: 5
+          unit_of_measurement: W
+
+    max_step:
+      name: Maximale Schrittgroesse
+      description: >
+        Größte Leistungsänderung pro Regelvorgang.
+        Begrenzt schnelle Leistungssprünge und sorgt für ruhiges Regelverhalten.
+      default: 400
+      selector:
+        number:
+          min: 25
+          max: 1000
+          step: 25
+          unit_of_measurement: W
+
+    debug:
+      name: Debug Logging
+      description: >
+        Schreibt ausführliche Informationen über Regelung,
+        Zustandswechsel und Entscheidungen ins Home Assistant Log.
+      default: true
+      selector:
+        boolean:
+
+mode: restart
+
+trigger:
+  - platform: state
+    entity_id: !input grid_sensor
+
+variables:
+  grid_sensor: !input grid_sensor
+  mode_select: !input power_mode
+  power_number: !input power_limit
+
+  grid: "{{ states(grid_sensor) | float(0) }}"
+  mode: "{{ states(mode_select) }}"
+  power: "{{ states(power_number) | float(100) }}"
+
+  target_charge: !input target_charge
+  target_discharge: !input target_discharge
+  switch_threshold: !input switch_threshold
+  switch_delay: !input switch_delay
+  min_power: !input min_power
+  max_power: !input max_power
+  deadband: !input deadband
+  max_step: !input max_step
+
+  _helper_state: !input helper_state
+  _helper_since: !input helper_since
+  _helper_debug: !input helper_debug
+  _debug_enabled: !input debug
+
+  # Abweichung vom Zielwert
+  # CHARGE: error = target - grid (Einspeisung -> positiv -> power erhoehen)
+  # DISCHARGE: error = grid - target (Bezug -> positiv -> power erhoehen)
+  error: >
+    {% if mode == "charge" %}
+      {{ (target_charge | float(0)) - (grid | float(0)) }}
+    {% else %}
+      {{ (grid | float(0)) - (target_discharge | float(0)) }}
+    {% endif %}
+
+  abs_error: "{{ error | abs }}"
+
+  step: >
+    {% if abs_error < 30 %}
+      0
+    {% elif abs_error < 80 %}
+      20
+    {% elif abs_error < 150 %}
+      50
+    {% elif abs_error < 300 %}
+      100
+    {% elif abs_error < 600 %}
+      200
+    {% else %}
+      {{ max_step }}
+    {% endif %}
+
+action:
+
+  # ==========================================================
+  # INITIALISIERUNG: Bei unbekanntem Zustand
+  # ==========================================================
+  - alias: INITIALIZE
+    if:
+      - condition: template
+        value_template: >
+          {{ states(_helper_state)
+             in ['unknown', 'unavailable', '', 'None'] }}
+    then:
+      - if:
+          - condition: template
+            value_template: "{{ mode == 'charge' }}"
+        then:
+          - service: input_select.select_option
+            target:
+              entity_id: !input helper_state
+            data:
+              option: CHARGE
+        else:
+          - service: input_select.select_option
+            target:
+              entity_id: !input helper_state
+            data:
+              option: DISCHARGE
+      - if:
+          - condition: state
+            entity_id: !input helper_debug
+            state: "on"
+        then:
+          - service: logbook.log
+            data:
+              name: SOLIX
+              message: "Controller initialisiert. Mode={{ mode }}"
+      - stop: "Initialisiert"
+
+  # ==========================================================
+  # DEBUG LOGGING
+  # ==========================================================
+  - if:
+      - condition: template
+        value_template: "{{ _debug_enabled }}"
+    then:
+      - service: logbook.log
+        data:
+          name: SOLIX Controller
+          message: "Grid={{ grid }}W | Mode={{ mode }} | Power={{ power }}W | Error={{ error }}W | Step={{ step }}W"
+
+  # ==========================================================
+  # HAUPTREGELUNG: State Machine
+  # ==========================================================
+  - choose:
+
+      # ------------------------------------------------------
+      # STATE: CHARGE
+      # ------------------------------------------------------
+      - alias: STATE_CHARGE
+        conditions:
+          - condition: template
+            value_template: >
+              {{ states(_helper_state) == 'CHARGE' }}
+        sequence:
+          # Zu viel Bezug? -> REDUCE_CHARGE
+          # Nur bei Import wechseln (Einspeisung beim Laden ist gut!)
+          - if:
+              - condition: template
+                value_template: "{{ grid | float(0) > switch_threshold | float(0) }}"
+            then:
+              - service: input_select.select_option
+                target:
+                  entity_id: !input helper_state
+                data:
+                  option: REDUCE_CHARGE
+              - if:
+                  - condition: state
+                    entity_id: !input helper_debug
+                    state: "on"
+                then:
+                  - service: logbook.log
+                    data:
+                      name: SOLIX
+                      message: "CHARGE -> REDUCE_CHARGE (Grid={{ grid }}W)"
+              - stop: "Zu hoher Bezug"
+
+          # Totzone
+          - if:
+              - condition: template
+                value_template: >
+                  {{ (grid | float(0)) >= ((target_charge | float(0)) - (deadband | float(0)))
+                     and
+                     (grid | float(0)) <= ((target_charge | float(0)) + (deadband | float(0))) }}
+            then:
+              - stop: "Im Zielbereich"
+
+          # Dynamischer Regler
+          - variables:
+              direction: >
+                {% if error | float(0) > 0 %}
+                  1
+                {% else %}
+                  -1
+                {% endif %}
+              new_power: >
+                {% set p = (power | float(0)) + (direction | int(0) * (step | int(0))) %}
+                {% if p > max_power | float(0) %}
+                  {{ max_power }}
+                {% elif p < min_power | float(0) %}
+                  {{ min_power }}
+                {% else %}
+                  {{ p | round(0) }}
+                {% endif %}
+
+          # Leistung aendern (immer schreiben wenn sich was ändert)
+          - if:
+              - condition: template
+                value_template: >
+                  {{ (new_power | float(0)) != (power | float(0)) }}
+            then:
+              - service: number.set_value
+                target:
+                  entity_id: !input power_limit
+                data:
+                  value: "{{ new_power }}"
+              - if:
+                  - condition: state
+                    entity_id: !input helper_debug
+                    state: "on"
+                then:
+                  - service: logbook.log
+                    data:
+                      name: SOLIX
+                      message: "CHARGE {{ power }}W -> {{ new_power }}W (Grid={{ grid }}W)"
+
+      # ------------------------------------------------------
+      # STATE: REDUCE_CHARGE
+      # ------------------------------------------------------
+      - alias: STATE_REDUCE_CHARGE
+        conditions:
+          - condition: template
+            value_template: >
+              {{ states(_helper_state) == 'REDUCE_CHARGE' }}
+        sequence:
+          # Bereits Minimum? -> WAIT_DISCHARGE
+          - if:
+              - condition: template
+                value_template: "{{ (power | float(0)) <= (min_power | float(0)) }}"
+            then:
+              - service: input_select.select_option
+                target:
+                  entity_id: !input helper_state
+                data:
+                  option: WAIT_DISCHARGE
+              - service: input_datetime.set_datetime
+                target:
+                  entity_id: !input helper_since
+                data:
+                  datetime: "{{ now().strftime('%Y-%m-%d %H:%M:%S') }}"
+              - if:
+                  - condition: state
+                    entity_id: !input helper_debug
+                    state: "on"
+                then:
+                  - service: logbook.log
+                    data:
+                      name: SOLIX
+                      message: >
+                        WAIT_DISCHARGE gestartet.
+                        Grid={{ grid }}W |
+                        Power={{ power }}W |
+                        Warte {{ switch_delay }}s bis zur Umschaltentscheidung.
+              - stop: "Minimum erreicht"
+
+          # Leistung reduzieren
+          - variables:
+              new_power: >
+                {% set p = (power | float(0)) - (step | int(0)) %}
+                {% if p < min_power | float(0) %}
+                  {{ min_power }}
+                {% else %}
+                  {{ p | round(0) }}
+                {% endif %}
+
+          - service: number.set_value
+            target:
+              entity_id: !input power_limit
+            data:
+              value: "{{ new_power }}"
+
+          - if:
+              - condition: state
+                entity_id: !input helper_debug
+                state: "on"
+            then:
+              - service: logbook.log
+                data:
+                  name: SOLIX
+                  message: "REDUCE_CHARGE {{ power }}W -> {{ new_power }}W (Grid={{ grid }}W)"
+
+          - stop: "Reduziert"
+
+      # ------------------------------------------------------
+      # STATE: WAIT_DISCHARGE
+      # ------------------------------------------------------
+      - alias: STATE_WAIT_DISCHARGE
+        conditions:
+          - condition: template
+            value_template: >
+              {{ states(_helper_state) == 'WAIT_DISCHARGE' }}
+        sequence:
+          # Wartezeit berechnen
+          - variables:
+              wait_end: >
+                {{ as_timestamp(states(_helper_since))
+                   + (switch_delay | float(0)) }}
+
+          # Noch warten?
+          - if:
+              - condition: template
+                value_template: "{{ as_timestamp(now()) < wait_end | float(0) }}"
+            then:
+              - stop: "Wartezeit laeuft noch"
+
+          # Noch Netzbezug? -> DISCHARGE
+          - if:
+              - condition: template
+                value_template: "{{ grid | float(0) > switch_threshold | float(0) }}"
+            then:
+              - service: select.select_option
+                target:
+                  entity_id: !input power_mode
+                data:
+                  option: discharge
+              - service: number.set_value
+                target:
+                  entity_id: !input power_limit
+                data:
+                  value: !input min_power
+              - service: input_select.select_option
+                target:
+                  entity_id: !input helper_state
+                data:
+                  option: DISCHARGE
+              - if:
+                  - condition: state
+                    entity_id: !input helper_debug
+                    state: "on"
+                then:
+                  - service: logbook.log
+                    data:
+                      name: SOLIX
+                      message: "WAIT_DISCHARGE -> DISCHARGE"
+              - stop: "Entladung gestartet"
+
+            else:
+              # Kein Bezug mehr -> zurueck zu CHARGE
+              - service: input_select.select_option
+                target:
+                  entity_id: !input helper_state
+                data:
+                  option: CHARGE
+              - if:
+                  - condition: state
+                    entity_id: !input helper_debug
+                    state: "on"
+                then:
+                  - service: logbook.log
+                    data:
+                      name: SOLIX
+                      message: "WAIT_DISCHARGE -> CHARGE"
+              - stop: "Kein Bezug mehr"
+
+      # ------------------------------------------------------
+      # STATE: DISCHARGE
+      # ------------------------------------------------------
+      - alias: STATE_DISCHARGE
+        conditions:
+          - condition: template
+            value_template: >
+              {{ states(_helper_state) == 'DISCHARGE' }}
+        sequence:
+          # Zu viel Einspeisung? -> REDUCE_DISCHARGE
+          # Nur bei Export wechseln (Bezug beim Entladen ist gut!)
+          - if:
+              - condition: template
+                value_template: "{{ grid | float(0) < (-1 * (switch_threshold | float(0))) }}"
+            then:
+              - service: input_select.select_option
+                target:
+                  entity_id: !input helper_state
+                data:
+                  option: REDUCE_DISCHARGE
+              - if:
+                  - condition: state
+                    entity_id: !input helper_debug
+                    state: "on"
+                then:
+                  - service: logbook.log
+                    data:
+                      name: SOLIX
+                      message: "DISCHARGE -> REDUCE_DISCHARGE (Grid={{ grid }}W)"
+              - stop: "Zu hohe Einspeisung"
+
+          # Totzone
+          - if:
+              - condition: template
+                value_template: >
+                  {{ (grid | float(0)) >= ((target_discharge | float(0)) - (deadband | float(0)))
+                     and
+                     (grid | float(0)) <= ((target_discharge | float(0)) + (deadband | float(0))) }}
+            then:
+              - stop: "Im Zielbereich"
+
+          # Dynamischer Regler
+          - variables:
+              direction: >
+                {% if error | float(0) > 0 %}
+                  1
+                {% else %}
+                  -1
+                {% endif %}
+              new_power: >
+                {% set p = (power | float(0)) + (direction | int(0) * (step | int(0))) %}
+                {% if p > max_power | float(0) %}
+                  {{ max_power }}
+                {% elif p < min_power | float(0) %}
+                  {{ min_power }}
+                {% else %}
+                  {{ p | round(0) }}
+                {% endif %}
+
+          # Leistung aendern (immer schreiben wenn sich was ändert)
+          - if:
+              - condition: template
+                value_template: >
+                  {{ (new_power | float(0)) != (power | float(0)) }}
+            then:
+              - service: number.set_value
+                target:
+                  entity_id: !input power_limit
+                data:
+                  value: "{{ new_power }}"
+              - if:
+                  - condition: state
+                    entity_id: !input helper_debug
+                    state: "on"
+                then:
+                  - service: logbook.log
+                    data:
+                      name: SOLIX
+                      message: "DISCHARGE {{ power }}W -> {{ new_power }}W (Grid={{ grid }}W)"
+
+      # ------------------------------------------------------
+      # STATE: REDUCE_DISCHARGE
+      # ------------------------------------------------------
+      - alias: STATE_REDUCE_DISCHARGE
+        conditions:
+          - condition: template
+            value_template: >
+              {{ states(_helper_state) == 'REDUCE_DISCHARGE' }}
+        sequence:
+          # Bereits Minimum? -> WAIT_CHARGE
+          - if:
+              - condition: template
+                value_template: "{{ (power | float(0)) <= (min_power | float(0)) }}"
+            then:
+              - service: input_select.select_option
+                target:
+                  entity_id: !input helper_state
+                data:
+                  option: WAIT_CHARGE
+              - service: input_datetime.set_datetime
+                target:
+                  entity_id: !input helper_since
+                data:
+                  datetime: "{{ now().strftime('%Y-%m-%d %H:%M:%S') }}"
+              - if:
+                  - condition: state
+                    entity_id: !input helper_debug
+                    state: "on"
+                then:
+                  - service: logbook.log
+                    data:
+                      name: SOLIX
+                      message: "REDUCE_DISCHARGE -> WAIT_CHARGE"
+              - stop: "Minimum erreicht"
+
+          # Leistung reduzieren
+          - variables:
+              new_power: >
+                {% set p = (power | float(0)) - (step | int(0)) %}
+                {% if p < min_power | float(0) %}
+                  {{ min_power }}
+                {% else %}
+                  {{ p | round(0) }}
+                {% endif %}
+
+          - service: number.set_value
+            target:
+              entity_id: !input power_limit
+            data:
+              value: "{{ new_power }}"
+
+          - if:
+              - condition: state
+                entity_id: !input helper_debug
+                state: "on"
+            then:
+              - service: logbook.log
+                data:
+                  name: SOLIX
+                  message: "REDUCE_DISCHARGE {{ power }}W -> {{ new_power }}W (Grid={{ grid }}W)"
+
+          - stop: "Reduziert"
+
+      # ------------------------------------------------------
+      # STATE: WAIT_CHARGE
+      # ------------------------------------------------------
+      - alias: STATE_WAIT_CHARGE
+        conditions:
+          - condition: template
+            value_template: >
+              {{ states(_helper_state) == 'WAIT_CHARGE' }}
+        sequence:
+          # Wartezeit berechnen
+          - variables:
+              wait_end: >
+                {{ as_timestamp(states(_helper_since))
+                   + (switch_delay | float(0)) }}
+
+          # Noch warten?
+          - if:
+              - condition: template
+                value_template: "{{ as_timestamp(now()) < wait_end | float(0) }}"
+            then:
+              - stop: "Wartezeit laeuft noch"
+
+          # Noch Einspeisung? -> CHARGE
+          - if:
+              - condition: template
+                value_template: "{{ grid | float(0) < (-1 * (switch_threshold | float(0))) }}"
+            then:
+              - service: select.select_option
+                target:
+                  entity_id: !input power_mode
+                data:
+                  option: charge
+              - service: number.set_value
+                target:
+                  entity_id: !input power_limit
+                data:
+                  value: !input min_power
+              - service: input_select.select_option
+                target:
+                  entity_id: !input helper_state
+                data:
+                  option: CHARGE
+              - if:
+                  - condition: state
+                    entity_id: !input helper_debug
+                    state: "on"
+                then:
+                  - service: logbook.log
+                    data:
+                      name: SOLIX
+                      message: "WAIT_CHARGE -> CHARGE"
+              - stop: "Ladung gestartet"
+
+            else:
+              # Keine Einspeisung mehr -> zurueck zu DISCHARGE
+              - service: input_select.select_option
+                target:
+                  entity_id: !input helper_state
+                data:
+                  option: DISCHARGE
+              - if:
+                  - condition: state
+                    entity_id: !input helper_debug
+                    state: "on"
+                then:
+                  - service: logbook.log
+                    data:
+                      name: SOLIX
+                      message: "WAIT_CHARGE -> DISCHARGE"
+              - stop: "Keine Einspeisung mehr"
+
+    # ==========================================================
+    # DEFAULT: Failsafe bei unbekanntem Zustand
+    # ==========================================================
+    default:
+      - if:
+          - condition: state
+            entity_id: !input helper_debug
+            state: "on"
+        then:
+          - service: logbook.log
+            data:
+              name: SOLIX
+              message: "Unbekannter Zustand: {{ states(_helper_state) }}"
