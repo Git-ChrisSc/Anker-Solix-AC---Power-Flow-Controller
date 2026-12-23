@@ -1,19 +1,118 @@
-# Anker Solix Zero Feed-In Controller v3.1.0 - Volle Leistung bis SOC-Grenze
+Logo
+Issues
+Pull-Requests
+Meilensteine
+Erkunden
+ha_for_home
+/
+homeassistant-blueprint
+Intern
+Code
+Issues
+Pull-Requests
+Actions
+Pakete
+Projekte
+Releases
+Wiki
+Aktivität
+Einstellungen
+homeassistant-blueprint
+/
+blueprints
+/
+automation
+/
+battery
+/
+anker_solix_zero_feedin_controller.yaml
+
+openhands
+openhands
+c9a2f3d4a4
+v3.10.0: Debug-Logging per Helper (input_boolean) - Dashboard-schaltbar, ersetzt festes debug-Boolean
+vor 12 Minuten
+1171 Zeilen
+44 KiB
+YAML
+# Anker Solix Zero Feed-In Controller v3.10.0 - Debug-Logging per Helper (Dashboard-schaltbar)
 blueprint:
   name: Anker - Power Flow Controller
   description: >
-    Version 3.1.0
+    Version 3.10.0
 
-    Intelligenter Zero-Feed-In-Controller für die Anker SOLIX Solarbank AC
-    mit SOC-basierter Batterieschutzlogik.
+    Zero-Feed-In-Regler für die Anker SOLIX Solarbank AC.
 
-    Der Controller regelt die Lade- und Entladeleistung dynamisch, um den
-    Netzbezug bzw. die Netzeinspeisung möglichst nahe am Zielwert zu halten.
-    Eine Zustandsmaschine mit Leistungsrampen und Umschaltverzögerungen
-    verhindert unnötiges Pendeln zwischen Laden und Entladen.
+    v3.6.0 - Kompletter Neuaufbau als P-Regler:
+    - Die bisherige Zustandsmaschine (CHARGE/REDUCE/WAIT/DISCHARGE) erzeugte
+      einen systembedingten 60s-Sägezahn: schnelles Hochrampen (bis 150W/s)
+      liess die Anker ueberschiessen (Reaktionszeit ~8s), danach musste ein
+      REDUCE-Zustand die Leistung wieder stufenweise abbauen -> Pendeln.
+    - Stattdessen: fester Regelzyklus alle 5s, weiche proportionale Korrektur
+      new_power = power + Kp * error. Keine steilen Schritte, die Anker kann
+      zwischen zwei Befehlen reagieren, keine Ueberschwinger.
+    - Nur noch 3 Zustaende: CHARGE / DISCHARGE / STANDBY. REDUCE_* und WAIT_*
+      sind entfernt. Der Moduswechsel passiert als "Handshake" erst, wenn der
+      aktuelle Modus an seinem Leistungsminimum angekommen ist.
+    - Overshoot-Schutz bleibt: geladen/entladen wird nie mehr als der
+      aktuelle Ueberschuss/Bezug zulässt.
+
+    v3.7.0 - Schnelle Reaktion auf PV-Aenderungen (wechselhaftes Wetter):
+    - Feed-Forward ueber optionalen PV-Produktions-Sensor: Bei einem PV-
+      Sprung (Wolke weg/da) reagiert der Regler sofort mit der vollen
+      Sprungweite, statt erst auf den (gefilterten) Grid-Fehler zu warten.
+      Der Sprung wird direkt aus trigger.from_state/to_state abgeleitet,
+      kein zusaetzlicher History-Sensor noetig.
+    - Adaptiver Kp (Gain-Scheduling): |error| > 300W -> Kp=1.0 (volle
+      Sofort-Korrektur, Overshoot-Cap schuetzt), 80-300W -> Kp=0.6,
+      < 80W -> Kp=0.4 (Feinregelung). Verkuerzt die Konvergenz bei grossen
+      Ueberschuessen von ~30s auf ~6-10s.
+    - Regelzyklus 5s -> 2s (schnellere Regelrate, kurze Reaktionszeiten).
+
+    v3.8.0 - Bekannte Verbraucher herausrechnen (Variante A):
+    - Neue Mehrfachauswahl "Bekannte Verbraucher" (Power-Sensoren in
+      Watt, z.B. Fussbodenheizung, IT-Last) + Toggle "Bekannte
+      Verbraucher herausrechnen".
+    - EIN: Die Summe der Geraete-Sensoren wird von der gemessenen
+      Netzleistung abgezogen. Der Regler sieht nur den Rest-Verbrauch
+      und reagiert nicht auf das Zu-/Abschalten bekannter Geraete -
+      diese laufen bewusst uebers Netz (Akku wird geschont).
+      Beispiel: Zaehler 800W, Fussbodenheizung 200W -> geregelt wird
+      auf 600W. Gilt fuer Fehler, Overshoot-Caps, Moduswechsel und
+      STANDBY-Logik.
+    - Fail-safe: Sensoren, die unavailable sind oder aelter als 120s,
+      zaehlen als 0W (der Regler faellt automatisch auf normales
+      Verhalten zurueck).
+
+    v3.9.0 - Nur-Laden-Modus (Winter):
+    - Neues Pflicht-Feld "Nur-Laden-Modus (Winter)" (input_boolean-Helper,
+      z.B. input_boolean.anker_solix_charge_only - vom Dashboard aus
+      schaltbar). EIN: Ueberschuss wird geladen, aber die Entladung ist
+      komplett gesperrt - ideal im Winter, damit der Akku sich nicht
+      Zyklus fuer Zyklus tiefentlaedt.
+    - EIN: DISCHARGE wird sofort beendet (innerhalb eines 2s-Zyklus),
+      kein Uebergang zu DISCHARGE mehr. Der Akku laedt NUR bei echtem
+      PV-Ueberschuss (Lade-Floor 0W statt min_charge_power - kein
+      Netz-Bezug in den Akku), bis max_soc erreicht ist, danach ruht er.
+      Bezug/Leistung des Hauses läuft voll übers Netz.
+    - AUS: normales Verhalten (regeln inkl. Entladung). Der Helper muss
+      nicht entfernt werden - nur ausschalten.
+
+    v3.10.0 - Debug-Logging per Helper:
+    - Das Blueprint-Boolean "Debug Logging" (true/false fest in der
+      Automation) ist ersetzt durch das Pflicht-Feld "Debug Logging
+      (Helper)" (input_boolean, z.B. input_boolean.anker_solix_debug).
+      Das ausfuehrliche Regelungs-Logging ist damit vom Dashboard aus
+      schaltbar und wirkt innerhalb eines 2s-Regelzyklus - ohne die
+      Automation neu zu konfigurieren. AUS/unbekannt = stiller Betrieb.
+
+    Die Lade- und Entladeleistung wird proportional zur Netzabweichung
+    geregelt, um den Netzbezug bzw. die Netzeinspeisung möglichst nahe am
+    Zielwert zu halten. Ein Median-Filter (5 Werte) eliminiert Modbus-
+    Lesefehler und kurze Lastspikes.
 
     SOC-Limits werden automatisch von der Solarbank gelesen und können
-    optional überschrieben werden. 
+    optional überschrieben werden.
   domain: automation
 
   input:
@@ -25,6 +124,93 @@ blueprint:
       selector:
         entity:
           domain: sensor
+
+    grid_history_sensor:
+      name: Grid-Historie (Median)
+      description: >
+        Template-Sensor, der die letzten 5 Werte des Netzleistungs-Sensors
+        als kommagetrennte Liste bereitstellt (siehe README). Der Blueprint
+        bildet daraus den Median und eliminiert so einzelne
+        Zaehler-/Modbus-Lesefehler. Vorbereitung in configuration.yaml nötig.
+      selector:
+        entity:
+          domain: sensor
+
+    pv_power_sensor:
+      name: PV-Produktion (Feed-Forward)
+      description: >
+        Sensor fuer die gesamte PV-Erzeugung in Watt (z.B. Wechselrichter).
+        Aktiviert den Feed-Forward: Bei einem PV-Sprung reagiert der Regler
+        sofort mit der vollen Sprungweite (Wolke weg -> sofort mehr laden,
+        Wolke da -> sofort weniger laden/entladen), bevor der gefilterte
+        Grid-Fehler ueberhaupt reagiert. Mit dem Toggle "PV-Feed-Forward
+        aktiv" abschaltbar (dann verhaelt sich der Regler wie bisher).
+      selector:
+        entity:
+          domain: sensor
+
+    pv_feedforward:
+      name: PV-Feed-Forward aktiv
+      description: >
+        EIN: Bei PV-Spruengen wird die Aenderung sofort vollstaendig in die
+        Lade-/Entladeleistung uebernommen (schnelle Reaktion bei wechselhaftem
+        Wetter). AUS: Nur Grid-Rueckkopplung (wie vor v3.7.0).
+      default: true
+      selector:
+        boolean:
+
+    median_filter:
+      name: Median-Filter aktiv
+      description: >
+        EIN: Der Regler nutzt den Median der letzten 5 Grid-Werte
+        (geglättet, ~5-10s träger, filtert Ausreißer und kurze Lastspikes).
+        AUS: Der Regler nutzt den ungefilterten Rohwert des Grid-Sensors
+        (sofortige Reaktion, aber anfällig für Pendeln bei Störsignalen).
+      default: true
+      selector:
+        boolean:
+
+    device_power_sensors:
+      name: Bekannte Verbraucher (Sensoren)
+      description: >
+        Optional: Power-Sensoren (Watt) bekannter Verbraucher, z.B.
+        Fussbodenheizung, IT-Last, Wärmepumpe. Mit dem Toggle "Bekannte
+        Verbraucher herausrechnen" wird ihre Summe von der gemessenen
+        Netzleistung abgezogen - der Regler regelt dann nur auf den
+        Rest-Verbrauch des Hauses. Wichtig: Nur Sensoren von Verbrauchern
+        angeben, die durch den Netz-Zähler laufen. Unavailable Sensoren
+        oder Werte älter als 120s zählen als 0W (Fail-safe).
+      default: []
+      selector:
+        entity:
+          domain: sensor
+          device_class: power
+          multiple: true
+
+    device_compensation:
+      name: Bekannte Verbraucher herausrechnen
+      description: >
+        EIN: Die Summe der bekannten Verbraucher-Sensoren wird von der
+        gemessenen Netzleistung abgezogen; der Regler sieht nur den
+        Rest-Verbrauch. AUS: Der Regler regelt auf die volle Netzleistung
+        (die Sensor-Auswahl bleibt erhalten, nur temporär deaktiviert).
+      default: false
+      selector:
+        boolean:
+
+    charge_only_toggle:
+      name: Nur-Laden-Modus (Winter)
+      description: >
+        Input-Boolean-Helper (z.B. input_boolean.anker_solix_charge_only),
+        um den Nur-Laden-Modus vom Dashboard aus zu schalten.
+        EIN (Winter): Ueberschuss wird geladen, Entladung ist komplett
+        gesperrt. Der Akku laedt nur bei echtem PV-Ueberschuss (kein
+        Netz-Bezug in den Akku), bis max_soc erreicht ist - danach ruht
+        er. Bezug läuft übers Netz. Verhindert schleichende Tiefentladung
+        im Winter. AUS: normales Verhalten inkl. Entladung.
+      selector:
+        entity:
+          domain: input_boolean
 
     power_mode:
       name: Leistungsfluss
@@ -46,8 +232,7 @@ blueprint:
       name: Controller-Zustand
       description: >
         Input-Select Helper für den internen Zustand.
-        Optionen: CHARGE / REDUCE_CHARGE / WAIT_DISCHARGE /
-        DISCHARGE / REDUCE_DISCHARGE / WAIT_CHARGE
+        Optionen: CHARGE / DISCHARGE / STANDBY
       selector:
         entity:
           domain: input_select
@@ -59,14 +244,6 @@ blueprint:
       selector:
         entity:
           domain: input_datetime
-
-    helper_debug:
-      name: Debug Helper
-      description: >
-        Input-Boolean Helper zum Aktivieren/Deaktivieren der Debug-Ausgaben.
-      selector:
-        entity:
-          domain: input_boolean
 
     soc_sensor:
       name: Batterie SOC
@@ -96,14 +273,6 @@ blueprint:
       selector:
         entity:
           domain: number
-
-    battery_capacity_entity:
-      name: Batteriekapazitaet
-      description: >
-        Sensor für die tatsächliche Batteriekapazität in kWh.
-      selector:
-        entity:
-          domain: sensor
 
     override_max_soc:
       name: Override Max SOC
@@ -135,12 +304,11 @@ blueprint:
       name: Zielwert Laden
       description: >
         Gewünschte Netzleistung während des Ladens.
-        Ein kleiner negativer Wert (z. B. -20 W) verhindert unnötiges Pendeln.
       default: -20
       selector:
         number:
-          min: -300
-          max: 0
+          min: -50
+          max: 50
           step: 5
           unit_of_measurement: W
 
@@ -148,34 +316,21 @@ blueprint:
       name: Zielwert Entladen
       description: >
         Gewünschte Netzleistung während des Entladens.
-        Ein kleiner positiver Wert (z. B. 20 W) verhindert versehentliche Einspeisung.
       default: 20
       selector:
         number:
-          min: 0
-          max: 300
+          min: -50
+          max: 50
           step: 5
           unit_of_measurement: W
 
-    switch_threshold:
-      name: Umschaltschwelle
+    switch_delay_charge_to_discharge:
+      name: Verzoegerung Laden→Entladen
       description: >
-        Netzleistung, ab der ein Wechsel zwischen Laden und Entladen vorbereitet wird.
-        Kleinere Abweichungen werden nur durch Nachregeln der Leistung ausgeglichen.
-      default: 300
-      selector:
-        number:
-          min: 50
-          max: 1500
-          step: 25
-          unit_of_measurement: W
-
-    switch_delay:
-      name: Umschaltverzoegerung
-      description: >
-        Wartezeit nach Erreichen der Mindestleistung, bevor tatsächlich
-        zwischen Laden und Entladen umgeschaltet wird.
-      default: 20
+        Wartezeit (Sekunden), die ein anhaltender Netzbezug am
+        Mindestwert der Ladeleistung vorliegen muss, bevor auf Entladen
+        umgeschaltet wird. Verhindert Modus-Hysterese.
+      default: 30
       selector:
         number:
           min: 5
@@ -183,15 +338,43 @@ blueprint:
           step: 1
           unit_of_measurement: s
 
-    min_power:
-      name: Minimalleistung
+    switch_delay_discharge_to_charge:
+      name: Verzoegerung Entladen→Laden
       description: >
-        Kleinste zulässige Lade- bzw. Entladeleistung der Solarbank.
-        Diese Leistung wird auch als Startwert nach einem Richtungswechsel verwendet.
+        Wartezeit (Sekunden), die eine anhaltende Netzeinspeisung am
+        Mindestwert der Entladeleistung vorliegen muss, bevor auf Laden
+        umgeschaltet wird. Verhindert Modus-Hysterese.
+      default: 30
+      selector:
+        number:
+          min: 5
+          max: 120
+          step: 1
+          unit_of_measurement: s
+
+    min_charge_power:
+      name: Minimale Ladeleistung
+      description: >
+        Kleinste zulässige Ladeleistung der Solarbank.
+        Unterhalb dieses Werts geht die Anker in den Standby.
+        Empfohlen: 100W ( Firmware < v1.4.1: 100W Minimum ).
       default: 100
       selector:
         number:
-          min: 0
+          min: 50
+          max: 500
+          step: 10
+          unit_of_measurement: W
+
+    min_discharge_power:
+      name: Minimale Entladeleistung
+      description: >
+        Kleinste zulässige Entladeleistung der Solarbank.
+        Ab Firmware v1.4.1 sind Werte ab 1W möglich.
+      default: 10
+      selector:
+        number:
+          min: 1
           max: 500
           step: 10
           unit_of_measurement: W
@@ -222,12 +405,27 @@ blueprint:
           step: 5
           unit_of_measurement: W
 
+    kp:
+      name: Proportionalbeiwert (Kp)
+      description: >
+        Wie stark der Regler pro Regelzyklus (5s) auf eine Netzabweichung
+        reagiert. 1.0 = komplette Korrektur sofort, 0.5 = halbe Korrektur
+        pro Zyklus. Wegen der Anker-Reaktionszeit (~8s) wird 0.3-0.5
+        empfohlen. Zu hohe Werte können wieder zu Pendeln führen.
+      default: 0.4
+      selector:
+        number:
+          min: 0.1
+          max: 1.0
+          step: 0.05
+
     max_step:
       name: Maximale Schrittgroesse
       description: >
-        Größte Leistungsänderung pro Regelvorgang.
-        Begrenzt schnelle Leistungssprünge und sorgt für ruhiges Regelverhalten.
-      default: 400
+        Harte Obergrenze für die Leistungsänderung pro Regelvorgang.
+        Wirkt zusätzlich zum Proportionalbeiwert als Schutz gegen
+        zu schnelle Leistungssprünge.
+      default: 200
       selector:
         number:
           min: 25
@@ -235,22 +433,27 @@ blueprint:
           step: 25
           unit_of_measurement: W
 
-    debug:
-      name: Debug Logging
+    helper_debug:
+      name: Debug Logging (Helper)
       description: >
-        Schreibt ausführliche Informationen über Regelung,
-        Zustandswechsel und Entscheidungen ins Home Assistant Log.
-      default: true
+        Input-Boolean-Helper (z.B. input_boolean.anker_solix_debug), um
+        das ausführliche Regelungs-Logging vom Dashboard aus zu
+        schalten. EIN: Debug-Meldungen (Regelung, Zustandswechsel,
+        Entscheidungen) ins Logbuch. AUS: stiller Betrieb. Wirkt innerhalb
+        eines Regelzyklus (2s), kein Neuladen der Automation noetig.
       selector:
-        boolean:
+        entity:
+          domain: input_boolean
 
 mode: restart
 
 trigger:
-  - platform: state
-    entity_id: !input grid_sensor
+  - platform: time_pattern
+    seconds: "/2"
   - platform: state
     entity_id: !input soc_sensor
+  - platform: state
+    entity_id: !input pv_power_sensor
 
 variables:
   grid_sensor: !input grid_sensor
@@ -259,14 +462,114 @@ variables:
   _soc_entity: !input soc_sensor
   _max_soc_entity: !input max_soc_entity
   _min_soc_entity: !input min_soc_entity
-  _battery_capacity_entity: !input battery_capacity_entity
   _override_max_soc: !input override_max_soc
   _override_min_soc: !input override_min_soc
 
-  grid: "{{ states(grid_sensor) | float(0) }}"
+  _helper_state: !input helper_state
+  _helper_since: !input helper_since
+  # Debug-Logging per Helper (v3.10.0): vom Dashboard schaltbar,
+  # wirkt innerhalb eines 2s-Zyklus. Helper AUS/unbekannt -> still.
+  _debug_helper: !input helper_debug
+  _debug_enabled: "{{ is_state(_debug_helper, 'on') }}"
+  _history_sensor: !input grid_history_sensor
+  _median_filter: !input median_filter
+
+  # Feed-Forward: PV-Sensor + Toggle. Aktiv -> bei einem PV-Sprung wird
+  # delta_pv (to_state - from_state) als Sofort-Korrektur addiert. Bei
+  # time_pattern-Laeufen oder deaktiviertem Toggle ist delta_pv = 0.
+  _pv_sensor: !input pv_power_sensor
+  _pv_ff: !input pv_feedforward
+  pv_enabled: "{{ _pv_ff | bool(false) }}"
+  pv_now: "{{ states(_pv_sensor) | float(0) }}"
+  delta_pv: >
+    {% if not pv_enabled %}
+      0
+    {% elif trigger is defined and trigger is not none
+            and trigger.platform == 'state'
+            and trigger.to_state is defined
+            and trigger.to_state.entity_id == _pv_sensor
+            and trigger.from_state is defined
+            and trigger.from_state is not none
+            and trigger.from_state.state not in ['unknown', 'unavailable', '', 'None']
+            and trigger.to_state.state not in ['unknown', 'unavailable', '', 'None'] %}
+      {{ (trigger.to_state.state | float(0)) - (trigger.from_state.state | float(0)) }}
+    {% else %}
+      0
+    {% endif %}
+
   mode: "{{ states(mode_select) }}"
   power: "{{ states(power_number) | float(100) }}"
   soc: "{{ states(_soc_entity) | float(50) }}"
+
+  # Median-Filter: Der History-Sensor (Template) hält die letzten 5
+  # Grid-Werte als kommagetrennte Liste. Der Blueprint bildet daraus den
+  # Median und eliminiert einzelne Zaehler-/Modbus-Lesefehler sowie kurze
+  # Lastspikes (bis ~10s). Über den Toggle 'median_filter' abschaltbar:
+  # AUS -> Regler nutzt den ungefilterten Rohwert (sofortige Reaktion).
+  grid_raw: "{{ states(grid_sensor) | float(0) }}"
+  grid: >
+    {% if not _median_filter %}
+      {{ grid_raw }}
+    {% else %}
+      {% set hist = states(_history_sensor) | default('') %}
+      {% if hist in ['', 'unknown', 'unavailable', 'None'] %}
+        {% set vals = [] %}
+      {% else %}
+        {% set vals = hist.split(',') | map('float', 0) | list %}
+      {% endif %}
+      {% set sorted = vals | sort %}
+      {% set n = sorted | length %}
+      {% if n >= 5 %}
+        {{ sorted[2] }}
+      {% elif n == 4 %}
+        {{ ((sorted[1] + sorted[2]) / 2) }}
+      {% elif n == 3 %}
+        {{ sorted[1] }}
+      {% elif n == 2 %}
+        {{ ((sorted[0] + sorted[1]) / 2) }}
+      {% else %}
+        {{ grid_raw }}
+      {% endif %}
+    {% endif %}
+
+  # Bekannte Verbraucher (Variante A: herausrechnen).
+  # _device_sensors: Liste von Power-Sensoren (Default: leere Liste).
+  # device_sum: Summe aller verfuegbaren, frischen Sensoren (<120s).
+  # Fail-safe: Toggle aus, Liste leer, Sensor unavailable/veraltet -> 0W,
+  # der Regler faellt automatisch auf die volle Netzleistung zurueck.
+  _device_sensors: !input device_power_sensors
+  _device_comp: !input device_compensation
+  device_sum: >
+    {% if not _device_comp %}
+      0
+    {% elif _device_sensors is none or _device_sensors == '' %}
+      0
+    {% else %}
+      {% set sensors = _device_sensors if _device_sensors is string else _device_sensors | list %}
+      {% set ns = namespace(sum=0.0) %}
+      {% for o in expand(sensors) %}
+        {% if o.state in ['unknown', 'unavailable', 'none', 'None', '']
+              or (now() - o.last_updated).total_seconds() > 120 %}
+          {# Sensor ausgefallen/veraltet -> 0W zaehlen (Fail-safe) #}
+        {% else %}
+          {% set ns.sum = ns.sum + (o.state | float(0)) %}
+        {% endif %}
+      {% endfor %}
+      {{ ns.sum | round(1) }}
+    {% endif %}
+
+  # Regelwert: Netzleistung minus bekannte Verbraucher. Nur dieser Wert
+  # geht in Fehler, Overshoot-Caps, Moduswechsel-Handshakes und die
+  # STANDBY-Logik. Ohne aktive Herausrechnung gilt grid_reg == grid
+  # (Verhalten identisch zu vor v3.8.0).
+  grid_reg: "{{ (grid | float(0)) - (device_sum | float(0)) }}"
+
+  # Nur-Laden-Modus (Winter, v3.9.0): Entladung komplett gesperrt,
+  # Laden nur bei echtem PV-Ueberschuss (Lade-Floor 0W statt
+  # min_charge_power - kein Netz-Bezug in den Akku).
+  # Helper AUS/unbekannt -> false -> normales Verhalten (fail-safe offen).
+  _charge_only_helper: !input charge_only_toggle
+  charge_only: "{{ is_state(_charge_only_helper, 'on') }}"
 
   # SOC-Limits: Override oder Anker-Wert
   max_soc: >
@@ -285,51 +588,52 @@ variables:
       {{ states(_min_soc_entity) | float(10) }}
     {% endif %}
 
-  battery_capacity: "{{ states(_battery_capacity_entity) | float(2.996) }}"
-
-  # Keine SOC-Soft-Reduktion: Volle Leistung bis MaxSOC/MinSOC
-  soc_charge_factor: "1"
-  soc_discharge_factor: "1"
-
   target_charge: !input target_charge
   target_discharge: !input target_discharge
-  switch_threshold: !input switch_threshold
-  switch_delay: !input switch_delay
-  min_power: !input min_power
-  max_power: !input max_power
   deadband: !input deadband
+  _switch_delay_c2d: !input switch_delay_charge_to_discharge
+  _switch_delay_d2c: !input switch_delay_discharge_to_charge
+  switch_delay_c2d: "{{ _switch_delay_c2d | float(20) }}"
+  switch_delay_d2c: "{{ _switch_delay_d2c | float(20) }}"
+  min_charge_power: !input min_charge_power
+  min_discharge_power: !input min_discharge_power
+  max_power: !input max_power
   max_step: !input max_step
+  kp: !input kp
 
-  _helper_state: !input helper_state
-  _helper_since: !input helper_since
-  _helper_debug: !input helper_debug
-  _debug_enabled: !input debug
+  # Zeit seit dem letzten Zustandswechsel (fuer Moduswechsel-Hysterese)
+  since_last_change: >
+    {% set since = states(_helper_since) %}
+    {% if since in ['unknown', 'unavailable', '', 'None'] %}
+      99999
+    {% else %}
+      {{ as_timestamp(now()) - as_timestamp(since) | default(0) }}
+    {% endif %}
 
   # Abweichung vom Zielwert
-  # CHARGE: error = target - grid (Einspeisung -> positiv -> power erhoehen)
-  # DISCHARGE: error = grid - target (Bezug -> positiv -> power erhoehen)
+  # CHARGE: error = target_charge - grid_reg (Einspeisung -> positiv -> mehr laden)
+  # DISCHARGE: error = grid_reg - target_discharge (Bezug -> positiv -> mehr entladen)
+  # grid_reg = Netzleistung minus bekannte Verbraucher (v3.8.0)
   error: >
     {% if mode == "charge" %}
-      {{ (target_charge | float(0)) - (grid | float(0)) }}
+      {{ (target_charge | float(0)) - (grid_reg | float(0)) }}
     {% else %}
-      {{ (grid | float(0)) - (target_discharge | float(0)) }}
+      {{ (grid_reg | float(0)) - (target_discharge | float(0)) }}
     {% endif %}
 
   abs_error: "{{ error | abs }}"
 
-  step: >
-    {% if abs_error < 30 %}
-      0
-    {% elif abs_error < 80 %}
-      20
-    {% elif abs_error < 150 %}
-      50
-    {% elif abs_error < 300 %}
-      100
-    {% elif abs_error < 600 %}
-      200
+  # Adaptiver Kp (Gain-Scheduling): Grosser Fehler -> voll zupacken (der
+  # Overshoot-Cap begrenzt auf den messbaren Ueberschuss), kleiner Fehler ->
+  # fein regeln. Verkuertzt die Konvergenz bei grossen Ueberschuessen von
+  # ~30s auf wenige Zyklen.
+  kp_adaptive: >
+    {% if abs_error | float(0) > 300 %}
+      1.0
+    {% elif abs_error | float(0) > 80 %}
+      0.6
     {% else %}
-      {{ max_step }}
+      {{ kp | float(0.4) }}
     {% endif %}
 
 action:
@@ -344,24 +648,60 @@ action:
           {{ states(_helper_state)
              in ['unknown', 'unavailable', '', 'None'] }}
     then:
+      - service: input_datetime.set_datetime
+        target:
+          entity_id: !input helper_since
+        data:
+          datetime: "{{ now().strftime('%Y-%m-%d %H:%M:%S') }}"
       - if:
           - condition: template
-            value_template: "{{ mode == 'charge' }}"
+            value_template: >
+              {{ (mode == 'charge'
+                  and (soc | float(50)) >= (max_soc | float(95))) }}
         then:
           - service: input_select.select_option
             target:
               entity_id: !input helper_state
             data:
-              option: CHARGE
-        else:
+              option: STANDBY
+          - if:
+              - condition: template
+                value_template: "{{ _debug_enabled }}"
+            then:
+              - service: logbook.log
+                data:
+                  name: SOLIX
+                  message: "Controller initialisiert -> STANDBY (SOC={{ soc }}% >= Max={{ max_soc }}%)"
+      # Nur-Laden-Modus (Winter): immer im STANDBY starten (kein Entladen,
+      # Ueberschuss-Ladung startet automatisch aus dem STANDBY heraus).
+      - if:
+          - condition: template
+            value_template: "{{ charge_only }}"
+        then:
           - service: input_select.select_option
             target:
               entity_id: !input helper_state
             data:
-              option: DISCHARGE
+              option: STANDBY
+        else:
+          - if:
+              - condition: template
+                value_template: "{{ mode == 'charge' }}"
+            then:
+              - service: input_select.select_option
+                target:
+                  entity_id: !input helper_state
+                data:
+                  option: CHARGE
+            else:
+              - service: input_select.select_option
+                target:
+                  entity_id: !input helper_state
+                data:
+                  option: DISCHARGE
       - if:
           - condition: template
-            value_template: "{{ is_state(_helper_debug, 'on') }}"
+            value_template: "{{ _debug_enabled }}"
         then:
           - service: logbook.log
             data:
@@ -380,12 +720,15 @@ action:
         data:
           name: SOLIX Controller
           message: >
-            Grid={{ grid }}W | Mode={{ mode }} | Power={{ power }}W |
+            Grid={{ grid }}W (raw={{ grid_raw }}W) |
+            Geraete={{ device_sum | round(1) }}W | Regelwert={{ grid_reg | round(1) }}W |
+            Mode={{ mode }} | Power={{ power }}W |
             SOC={{ soc }}% ({{ min_soc }}-{{ max_soc }}%) |
-            Error={{ error }}W | Step={{ step }}W
+            Error={{ error }}W | Kp={{ kp_adaptive }} | PV={{ pv_now }}W | dPV={{ delta_pv }}W |
+            Winter={{ 'AN' if charge_only else 'aus' }} | Zustand={{ states(_helper_state) }}
 
   # ==========================================================
-  # SOC-GATE: Sanftes Reduzieren bei Annäherung an Limits
+  # SOC-GATE: Bei erreichtem Limit auf STANDBY
   # ==========================================================
   - alias: SOC_GATE_CHARGE
     if:
@@ -394,21 +737,34 @@ action:
           {{ mode == 'charge'
              and (soc | float(50)) >= (max_soc | float(95)) }}
     then:
-      # SOC erreicht Maximum -> Ladung stoppen
-      - service: number.set_value
-        target:
-          entity_id: !input power_limit
-        data:
-          value: 0
       - if:
           - condition: template
-            value_template: "{{ is_state(_helper_debug, 'on') }}"
+            value_template: "{{ states(_helper_state) != 'STANDBY' }}"
         then:
-          - service: logbook.log
+          - service: input_select.select_option
+            target:
+              entity_id: !input helper_state
             data:
-              name: SOLIX
-              message: "SOC GATE: Ladung gestoppt (SOC={{ soc }}% >= Max={{ max_soc }}%)"
-      - stop: "SOC Maximum erreicht"
+              option: STANDBY
+          - service: input_datetime.set_datetime
+            target:
+              entity_id: !input helper_since
+            data:
+              datetime: "{{ now().strftime('%Y-%m-%d %H:%M:%S') }}"
+          - service: number.set_value
+            target:
+              entity_id: !input power_limit
+            data:
+              value: 0
+          - if:
+              - condition: template
+                value_template: "{{ _debug_enabled }}"
+            then:
+              - service: logbook.log
+                data:
+                  name: SOLIX
+                  message: "-> STANDBY (SOC={{ soc }}% >= Max={{ max_soc }}%)"
+          - stop: "STANDBY - Batterie voll"
 
   - alias: SOC_GATE_DISCHARGE
     if:
@@ -417,24 +773,42 @@ action:
           {{ mode == 'discharge'
              and (soc | float(50)) <= (min_soc | float(10)) }}
     then:
-      # SOC erreicht Minimum -> Entladung stoppen
-      - service: number.set_value
-        target:
-          entity_id: !input power_limit
-        data:
-          value: 0
       - if:
           - condition: template
-            value_template: "{{ is_state(_helper_debug, 'on') }}"
+            value_template: "{{ states(_helper_state) != 'STANDBY' }}"
         then:
-          - service: logbook.log
+          - service: number.set_value
+            target:
+              entity_id: !input power_limit
             data:
-              name: SOLIX
-              message: "SOC GATE: Entladung gestoppt (SOC={{ soc }}% <= Min={{ min_soc }}%)"
-      - stop: "SOC Minimum erreicht"
+              value: 0
+          - service: select.select_option
+            target:
+              entity_id: !input power_mode
+            data:
+              option: charge
+          - service: input_select.select_option
+            target:
+              entity_id: !input helper_state
+            data:
+              option: STANDBY
+          - service: input_datetime.set_datetime
+            target:
+              entity_id: !input helper_since
+            data:
+              datetime: "{{ now().strftime('%Y-%m-%d %H:%M:%S') }}"
+          - if:
+              - condition: template
+                value_template: "{{ _debug_enabled }}"
+            then:
+              - service: logbook.log
+                data:
+                  name: SOLIX
+                  message: "SOC GATE: STANDBY (SOC={{ soc }}% <= Min={{ min_soc }}%)"
+          - stop: "SOC Minimum erreicht"
 
   # ==========================================================
-  # HAUPTREGELUNG: State Machine
+  # HAUPTREGELUNG: P-Regler mit 3 Zustaenden
   # ==========================================================
   - choose:
 
@@ -447,193 +821,21 @@ action:
             value_template: >
               {{ states(_helper_state) == 'CHARGE' }}
         sequence:
-          # Zu viel Bezug? -> REDUCE_CHARGE
-          - if:
-              - condition: template
-                value_template: "{{ grid | float(0) > switch_threshold | float(0) }}"
-            then:
-              - service: input_select.select_option
-                target:
-                  entity_id: !input helper_state
-                data:
-                  option: REDUCE_CHARGE
-              - if:
-                  - condition: template
-                    value_template: "{{ is_state(_helper_debug, 'on') }}"
-                then:
-                  - service: logbook.log
-                    data:
-                      name: SOLIX
-                      message: "CHARGE -> REDUCE_CHARGE (Grid={{ grid }}W)"
-              - stop: "Zu hoher Bezug"
-
-          # Totzone
+          # Moduswechsel CHARGE -> DISCHARGE (Handshake):
+          # Nur wenn die Ladeleistung am Minimum klebt (weiteres Reduzieren
+          # ist sinnlos) UND der Netzbezug ueber die Verzoegerungszeit
+          # anhaelt. Kurzfristiger Bezug wird stattdessen vom P-Regler
+          # sanft weggeregelt.
+          # Nur-Laden-Modus (Winter): kompletter Wechsel zu DISCHARGE
+          # gesperrt - der Akku entlaedet nie, Bezug läuft übers Netz.
           - if:
               - condition: template
                 value_template: >
-                  {{ (grid | float(0)) >= ((target_charge | float(0)) - (deadband | float(0)))
-                     and
-                     (grid | float(0)) <= ((target_charge | float(0)) + (deadband | float(0))) }}
-            then:
-              - stop: "Im Zielbereich"
-
-          # Dynamischer Regler
-          - variables:
-              direction: >
-                {% if error | float(0) > 0 %}
-                  1
-                {% else %}
-                  -1
-                {% endif %}
-              effective_max: "{{ max_power }}"
-              new_power: >
-                {% set p = (power | float(0)) + (direction | int(0) * (step | int(0))) %}
-                {% set eff_max = effective_max | float(max_power) %}
-                {% if p > eff_max %}
-                  {{ eff_max | round(0) }}
-                {% elif p < min_power | float(0) %}
-                  {{ min_power }}
-                {% else %}
-                  {{ p | round(0) }}
-                {% endif %}
-
-          # Leistung aendern
-          - if:
-              - condition: template
-                value_template: >
-                  {{ (new_power | float(0)) != (power | float(0)) }}
-            then:
-              - service: number.set_value
-                target:
-                  entity_id: !input power_limit
-                data:
-                  value: "{{ new_power }}"
-              - if:
-                  - condition: template
-                    value_template: "{{ is_state(_helper_debug, 'on') }}"
-                then:
-                  - service: logbook.log
-                    data:
-                      name: SOLIX
-                      message: >
-                        CHARGE {{ power }}W -> {{ new_power }}W
-                        (Grid={{ grid }}W | SOC={{ soc }}%
-                        Factor={{ soc_charge_factor }})
-
-      # ------------------------------------------------------
-      # STATE: REDUCE_CHARGE
-      # ------------------------------------------------------
-      - alias: STATE_REDUCE_CHARGE
-        conditions:
-          - condition: template
-            value_template: >
-              {{ states(_helper_state) == 'REDUCE_CHARGE' }}
-        sequence:
-          # Bereits Minimum? -> WAIT_DISCHARGE
-          - if:
-              - condition: template
-                value_template: "{{ (power | float(0)) <= (min_power | float(0)) }}"
-            then:
-              - service: input_select.select_option
-                target:
-                  entity_id: !input helper_state
-                data:
-                  option: WAIT_DISCHARGE
-              - service: input_datetime.set_datetime
-                target:
-                  entity_id: !input helper_since
-                data:
-                  datetime: "{{ now().strftime('%Y-%m-%d %H:%M:%S') }}"
-              - if:
-                  - condition: template
-                    value_template: "{{ is_state(_helper_debug, 'on') }}"
-                then:
-                  - service: logbook.log
-                    data:
-                      name: SOLIX
-                      message: >
-                        WAIT_DISCHARGE gestartet.
-                        Grid={{ grid }}W |
-                        Power={{ power }}W |
-                        SOC={{ soc }}% |
-                        Warte {{ switch_delay }}s bis zur Umschaltentscheidung.
-              - stop: "Minimum erreicht"
-
-          # Leistung reduzieren
-          - variables:
-              new_power: >
-                {% set p = (power | float(0)) - (step | int(0)) %}
-                {% if p < min_power | float(0) %}
-                  {{ min_power }}
-                {% else %}
-                  {{ p | round(0) }}
-                {% endif %}
-
-          - service: number.set_value
-            target:
-              entity_id: !input power_limit
-            data:
-              value: "{{ new_power }}"
-
-          - if:
-              - condition: template
-                value_template: "{{ is_state(_helper_debug, 'on') }}"
-            then:
-              - service: logbook.log
-                data:
-                  name: SOLIX
-                  message: "REDUCE_CHARGE {{ power }}W -> {{ new_power }}W (Grid={{ grid }}W)"
-
-          - stop: "Reduziert"
-
-      # ------------------------------------------------------
-      # STATE: WAIT_DISCHARGE
-      # ------------------------------------------------------
-      - alias: STATE_WAIT_DISCHARGE
-        conditions:
-          - condition: template
-            value_template: >
-              {{ states(_helper_state) == 'WAIT_DISCHARGE' }}
-        sequence:
-          # Wartezeit berechnen
-          - variables:
-              wait_end: >
-                {{ as_timestamp(states(_helper_since))
-                   + (switch_delay | float(0)) }}
-
-          # Noch warten?
-          - if:
-              - condition: template
-                value_template: "{{ as_timestamp(now()) < wait_end | float(0) }}"
-            then:
-              - stop: "Wartezeit laeuft noch"
-
-          # SOC-Limit prüfen: Nicht zu DISCHARGE wenn SOC >= max
-          - if:
-              - condition: template
-                value_template: >
-                  {{ (soc | float(50)) >= (max_soc | float(95)) }}
-            then:
-              - service: input_select.select_option
-                target:
-                  entity_id: !input helper_state
-                data:
-                  option: CHARGE
-              - if:
-                  - condition: template
-                    value_template: "{{ is_state(_helper_debug, 'on') }}"
-                then:
-                  - service: logbook.log
-                    data:
-                      name: SOLIX
-                      message: >
-                        WAIT_DISCHARGE -> CHARGE (SOC {{ soc }}% >= Max {{ max_soc }}%)
-              - stop: "SOC Max - bleibe beim Laden"
-
-          # Noch Netzbezug? -> DISCHARGE
-          - if:
-              - condition: template
-                value_template: "{{ grid | float(0) > switch_threshold | float(0) }}"
+                  {{ (grid_reg | float(0)) > ((target_discharge | float(0)) + (deadband | float(0)))
+                     and (power | float(0)) <= (min_charge_power | float(0))
+                     and (soc | float(50)) > (min_soc | float(10))
+                     and (since_last_change | float(99999)) >= (switch_delay_c2d | float(20))
+                     and not charge_only }}
             then:
               - service: select.select_option
                 target:
@@ -644,99 +846,61 @@ action:
                 target:
                   entity_id: !input power_limit
                 data:
-                  value: !input min_power
+                  value: !input min_discharge_power
               - service: input_select.select_option
                 target:
                   entity_id: !input helper_state
                 data:
                   option: DISCHARGE
-              - if:
-                  - condition: template
-                    value_template: "{{ is_state(_helper_debug, 'on') }}"
-                then:
-                  - service: logbook.log
-                    data:
-                      name: SOLIX
-                      message: "WAIT_DISCHARGE -> DISCHARGE (SOC={{ soc }}%)"
-              - stop: "Entladung gestartet"
-
-            else:
-              # Kein Bezug mehr -> zurueck zu CHARGE
-              - service: input_select.select_option
+              - service: input_datetime.set_datetime
                 target:
-                  entity_id: !input helper_state
+                  entity_id: !input helper_since
                 data:
-                  option: CHARGE
+                  datetime: "{{ now().strftime('%Y-%m-%d %H:%M:%S') }}"
               - if:
                   - condition: template
-                    value_template: "{{ is_state(_helper_debug, 'on') }}"
+                    value_template: "{{ _debug_enabled }}"
                 then:
                   - service: logbook.log
                     data:
                       name: SOLIX
-                      message: "WAIT_DISCHARGE -> CHARGE"
-              - stop: "Kein Bezug mehr"
+                      message: "CHARGE -> DISCHARGE (Regelwert={{ grid_reg | round(1) }}W bei Power={{ power }}W)"
+              - stop: "Zu DISCHARGE gewechselt"
 
-      # ------------------------------------------------------
-      # STATE: DISCHARGE
-      # ------------------------------------------------------
-      - alias: STATE_DISCHARGE
-        conditions:
-          - condition: template
-            value_template: >
-              {{ states(_helper_state) == 'DISCHARGE' }}
-        sequence:
-          # Zu viel Einspeisung? -> REDUCE_DISCHARGE
-          - if:
-              - condition: template
-                value_template: "{{ grid | float(0) < (-1 * (switch_threshold | float(0))) }}"
-            then:
-              - service: input_select.select_option
-                target:
-                  entity_id: !input helper_state
-                data:
-                  option: REDUCE_DISCHARGE
-              - if:
-                  - condition: template
-                    value_template: "{{ is_state(_helper_debug, 'on') }}"
-                then:
-                  - service: logbook.log
-                    data:
-                      name: SOLIX
-                      message: "DISCHARGE -> REDUCE_DISCHARGE (Grid={{ grid }}W)"
-              - stop: "Zu hohe Einspeisung"
-
-          # Totzone
+          # Totzone: Keine Korrektur im Zielbereich
           - if:
               - condition: template
                 value_template: >
-                  {{ (grid | float(0)) >= ((target_discharge | float(0)) - (deadband | float(0)))
-                     and
-                     (grid | float(0)) <= ((target_discharge | float(0)) + (deadband | float(0))) }}
+                  {{ (abs_error | float(0)) <= (deadband | float(20)) }}
             then:
               - stop: "Im Zielbereich"
 
-          # Dynamischer Regler mit SOC-Skalierung
+          # P-Regler + Feed-Forward
           - variables:
-              direction: >
-                {% if error | float(0) > 0 %}
-                  1
-                {% else %}
-                  -1
-                {% endif %}
-              effective_max: "{{ max_power }}"
+              # new_power = power + clamp(Kp_adaptiv * error, max_step) + delta_pv
+              # - Kp-Anteil: auf max_step begrenzt (ruhige Grundregelung)
+              # - delta_pv (Feed-Forward): PV-Sprung wird sofort voll
+              #   uebernommen (Sonne weg -> delta_pv>0 -> sofort mehr laden),
+              #   NICHT von max_step gekappt — sonst wirkungslos.
+              # - Overshoot-Cap begrenzt das Total auf den messbaren
+              #   Ueberschuss (nie mehr laden als die PV liefert).
+              # - min/max_charge_power als Endclamp.
               new_power: >
-                {% set p = (power | float(0)) + (direction | int(0) * (step | int(0))) %}
-                {% set eff_max = effective_max | float(max_power) %}
-                {% if p > eff_max %}
-                  {{ eff_max | round(0) }}
-                {% elif p < min_power | float(0) %}
-                  {{ min_power }}
+                {% set kp_f = kp_adaptive | float(0.4) %}
+                {% set err = error | float(0) %}
+                {% set ff = delta_pv | float(0) %}
+                {% set d_err = [[kp_f * err, max_step | float(0)] | min, -1 * (max_step | float(0))] | max %}
+                {% set p_target = (power | float(0)) + d_err + ff %}
+                {% set cap = (power | float(0)) - (grid_reg | float(0)) + (deadband | float(0)) %}
+                {% set p_capped = [p_target, cap] | min %}
+                {% set p_clamped = [p_capped, (max_power | float(0))] | min %}
+                {% set charge_floor = 0 if charge_only else (min_charge_power | float(0)) %}
+                {% if p_clamped < charge_floor %}
+                  {{ charge_floor | round(0) }}
                 {% else %}
-                  {{ p | round(0) }}
+                  {{ p_clamped | round(0) }}
                 {% endif %}
 
-          # Leistung aendern
           - if:
               - condition: template
                 value_template: >
@@ -749,35 +913,48 @@ action:
                   value: "{{ new_power }}"
               - if:
                   - condition: template
-                    value_template: "{{ is_state(_helper_debug, 'on') }}"
+                    value_template: "{{ _debug_enabled }}"
                 then:
                   - service: logbook.log
                     data:
                       name: SOLIX
                       message: >
-                        DISCHARGE {{ power }}W -> {{ new_power }}W
-                        (Grid={{ grid }}W | SOC={{ soc }}%
-                        Factor={{ soc_discharge_factor }})
+                        CHARGE {{ power }}W -> {{ new_power }}W
+                        (Regelwert={{ grid_reg | round(1) }}W | Error={{ error }}W | dPV={{ delta_pv }}W | SOC={{ soc }}%)
 
       # ------------------------------------------------------
-      # STATE: REDUCE_DISCHARGE
+      # STATE: DISCHARGE
       # ------------------------------------------------------
-      - alias: STATE_REDUCE_DISCHARGE
+      - alias: STATE_DISCHARGE
         conditions:
           - condition: template
             value_template: >
-              {{ states(_helper_state) == 'REDUCE_DISCHARGE' }}
+              {{ states(_helper_state) == 'DISCHARGE' }}
         sequence:
-          # Bereits Minimum? -> WAIT_CHARGE
+          # Nur-Laden-Modus (Winter): Entladung SOFORT beenden.
+          # Leistung auf 0, Anker in den Lademodus schalten (kann
+          # hardwareseitig nicht entladen), Zustand -> STANDBY.
+          # Das Haus läuft ab jetzt übers Netz, der Akku ruht bis zum
+          # naechsten PV-Ueberschuss. Reagiert innerhalb eines 2s-Zyklus.
           - if:
               - condition: template
-                value_template: "{{ (power | float(0)) <= (min_power | float(0)) }}"
+                value_template: "{{ charge_only }}"
             then:
+              - service: number.set_value
+                target:
+                  entity_id: !input power_limit
+                data:
+                  value: 0
+              - service: select.select_option
+                target:
+                  entity_id: !input power_mode
+                data:
+                  option: charge
               - service: input_select.select_option
                 target:
                   entity_id: !input helper_state
                 data:
-                  option: WAIT_CHARGE
+                  option: STANDBY
               - service: input_datetime.set_datetime
                 target:
                   entity_id: !input helper_since
@@ -785,89 +962,24 @@ action:
                   datetime: "{{ now().strftime('%Y-%m-%d %H:%M:%S') }}"
               - if:
                   - condition: template
-                    value_template: "{{ is_state(_helper_debug, 'on') }}"
+                    value_template: "{{ _debug_enabled }}"
                 then:
                   - service: logbook.log
                     data:
                       name: SOLIX
-                      message: "REDUCE_DISCHARGE -> WAIT_CHARGE"
-              - stop: "Minimum erreicht"
+                      message: "WINTER: Entladung gesperrt -> STANDBY (Regelwert={{ grid_reg | round(1) }}W | SOC={{ soc }}%)"
+              - stop: "Nur-Laden-Modus: keine Entladung"
 
-          # Leistung reduzieren
-          - variables:
-              new_power: >
-                {% set p = (power | float(0)) - (step | int(0)) %}
-                {% if p < min_power | float(0) %}
-                  {{ min_power }}
-                {% else %}
-                  {{ p | round(0) }}
-                {% endif %}
-
-          - service: number.set_value
-            target:
-              entity_id: !input power_limit
-            data:
-              value: "{{ new_power }}"
-
-          - if:
-              - condition: template
-                value_template: "{{ is_state(_helper_debug, 'on') }}"
-            then:
-              - service: logbook.log
-                data:
-                  name: SOLIX
-                  message: "REDUCE_DISCHARGE {{ power }}W -> {{ new_power }}W (Grid={{ grid }}W)"
-
-          - stop: "Reduziert"
-
-      # ------------------------------------------------------
-      # STATE: WAIT_CHARGE
-      # ------------------------------------------------------
-      - alias: STATE_WAIT_CHARGE
-        conditions:
-          - condition: template
-            value_template: >
-              {{ states(_helper_state) == 'WAIT_CHARGE' }}
-        sequence:
-          # Wartezeit berechnen
-          - variables:
-              wait_end: >
-                {{ as_timestamp(states(_helper_since))
-                   + (switch_delay | float(0)) }}
-
-          # Noch warten?
-          - if:
-              - condition: template
-                value_template: "{{ as_timestamp(now()) < wait_end | float(0) }}"
-            then:
-              - stop: "Wartezeit laeuft noch"
-
-          # SOC-Limit prüfen: Nicht zu CHARGE wenn SOC <= min
+          # Moduswechsel DISCHARGE -> CHARGE (Handshake):
+          # Erst wenn die Entladeleistung am Minimum klebt UND die
+          # Netzeinspeisung ueber die Verzoegerungszeit anhaelt.
           - if:
               - condition: template
                 value_template: >
-                  {{ (soc | float(50)) <= (min_soc | float(10)) }}
-            then:
-              - service: input_select.select_option
-                target:
-                  entity_id: !input helper_state
-                data:
-                  option: DISCHARGE
-              - if:
-                  - condition: template
-                    value_template: "{{ is_state(_helper_debug, 'on') }}"
-                then:
-                  - service: logbook.log
-                    data:
-                      name: SOLIX
-                      message: >
-                        WAIT_CHARGE -> DISCHARGE (SOC {{ soc }}% <= Min {{ min_soc }}%)
-              - stop: "SOC Min - bleibe beim Entladen"
-
-          # Noch Einspeisung? -> CHARGE
-          - if:
-              - condition: template
-                value_template: "{{ grid | float(0) < (-1 * (switch_threshold | float(0))) }}"
+                  {{ (grid_reg | float(0)) < (-1 * ((min_charge_power | float(0)) + (deadband | float(0))))
+                     and (power | float(0)) <= (min_discharge_power | float(0))
+                     and (soc | float(50)) < (max_soc | float(95))
+                     and (since_last_change | float(99999)) >= (switch_delay_d2c | float(20)) }}
             then:
               - service: select.select_option
                 target:
@@ -878,38 +990,208 @@ action:
                 target:
                   entity_id: !input power_limit
                 data:
-                  value: !input min_power
+                  value: !input min_charge_power
               - service: input_select.select_option
                 target:
                   entity_id: !input helper_state
                 data:
                   option: CHARGE
+              - service: input_datetime.set_datetime
+                target:
+                  entity_id: !input helper_since
+                data:
+                  datetime: "{{ now().strftime('%Y-%m-%d %H:%M:%S') }}"
               - if:
                   - condition: template
-                    value_template: "{{ is_state(_helper_debug, 'on') }}"
+                    value_template: "{{ _debug_enabled }}"
                 then:
                   - service: logbook.log
                     data:
                       name: SOLIX
-                      message: "WAIT_CHARGE -> CHARGE (SOC={{ soc }}%)"
-              - stop: "Ladung gestartet"
+                      message: "DISCHARGE -> CHARGE (Regelwert={{ grid_reg | round(1) }}W bei Power={{ power }}W)"
+              - stop: "Zu CHARGE gewechselt"
 
-            else:
-              # Keine Einspeisung mehr -> zurueck zu DISCHARGE
+          # Totzone: Keine Korrektur im Zielbereich
+          - if:
+              - condition: template
+                value_template: >
+                  {{ (abs_error | float(0)) <= (deadband | float(20)) }}
+            then:
+              - stop: "Im Zielbereich"
+
+          # P-Regler Entladen + Feed-Forward
+          - variables:
+              # Spiegelbild zu CHARGE: delta_pv wird SUBTRAHIERT
+              # (PV steigt -> weniger entladen noetig, sofort anpassen).
+              # Struktur identisch: Kp-Anteil max_step-gekappt, FF ungekappt,
+              # Overshoot-Cap begrenzt das Total.
+              new_power: >
+                {% set kp_f = kp_adaptive | float(0.4) %}
+                {% set err = error | float(0) %}
+                {% set ff = -1 * (delta_pv | float(0)) %}
+                {% set d_err = [[kp_f * err, max_step | float(0)] | min, -1 * (max_step | float(0))] | max %}
+                {% set p_target = (power | float(0)) + d_err + ff %}
+                {% set cap = (power | float(0)) + (grid_reg | float(0)) + (deadband | float(0)) %}
+                {% set p_capped = [p_target, cap] | min %}
+                {% set p_clamped = [p_capped, (max_power | float(0))] | min %}
+                {% if p_clamped < (min_discharge_power | float(0)) %}
+                  {{ (min_discharge_power | float(0)) | round(0) }}
+                {% else %}
+                  {{ p_clamped | round(0) }}
+                {% endif %}
+
+          - if:
+              - condition: template
+                value_template: >
+                  {{ (new_power | float(0)) != (power | float(0)) }}
+            then:
+              - service: number.set_value
+                target:
+                  entity_id: !input power_limit
+                data:
+                  value: "{{ new_power }}"
+              - if:
+                  - condition: template
+                    value_template: "{{ _debug_enabled }}"
+                then:
+                  - service: logbook.log
+                    data:
+                      name: SOLIX
+                      message: >
+                        DISCHARGE {{ power }}W -> {{ new_power }}W
+                        (Regelwert={{ grid_reg | round(1) }}W | Error={{ error }}W | dPV={{ delta_pv }}W | SOC={{ soc }}%)
+
+      # ------------------------------------------------------
+      # STATE: STANDBY
+      # ------------------------------------------------------
+      - alias: STATE_STANDBY
+        conditions:
+          - condition: template
+            value_template: >
+              {{ states(_helper_state) == 'STANDBY' }}
+        sequence:
+          # Nur-Laden-Modus (Winter): KEIN Uebergang zu DISCHARGE.
+          # Der Akku entlaedet nie; Bezug läuft übers Netz. Nur die
+          # Ueberschuss-Ladung (unten) bleibt aktiv.
+          # Netzbezug? -> DISCHARGE (nur wenn SOC > min_soc)
+          - if:
+              - condition: template
+                value_template: >
+                  {{ (grid_reg | float(0)) > ((target_discharge | float(0)) + (deadband | float(0)))
+                     and (soc | float(50)) > (min_soc | float(10))
+                     and not charge_only }}
+            then:
+              - service: select.select_option
+                target:
+                  entity_id: !input power_mode
+                data:
+                  option: discharge
+              - service: number.set_value
+                target:
+                  entity_id: !input power_limit
+                data:
+                  value: !input min_discharge_power
               - service: input_select.select_option
                 target:
                   entity_id: !input helper_state
                 data:
                   option: DISCHARGE
+              - service: input_datetime.set_datetime
+                target:
+                  entity_id: !input helper_since
+                data:
+                  datetime: "{{ now().strftime('%Y-%m-%d %H:%M:%S') }}"
               - if:
                   - condition: template
-                    value_template: "{{ is_state(_helper_debug, 'on') }}"
+                    value_template: "{{ _debug_enabled }}"
                 then:
                   - service: logbook.log
                     data:
                       name: SOLIX
-                      message: "WAIT_CHARGE -> DISCHARGE"
-              - stop: "Keine Einspeisung mehr"
+                      message: "STANDBY -> DISCHARGE (Regelwert={{ grid_reg | round(1) }}W)"
+              - stop: "Entladung gestartet"
+
+          # Netzbezug, aber SOC zu niedrig -> bleibe im STANDBY
+          - if:
+              - condition: template
+                value_template: >
+                  {{ (grid_reg | float(0)) > ((target_discharge | float(0)) + (deadband | float(0)))
+                     and (soc | float(50)) <= (min_soc | float(10))
+                     and (power | float(0)) != 0 }}
+            then:
+              - service: number.set_value
+                target:
+                  entity_id: !input power_limit
+                data:
+                  value: 0
+              - if:
+                  - condition: template
+                    value_template: "{{ _debug_enabled }}"
+                then:
+                  - service: logbook.log
+                    data:
+                      name: SOLIX
+                      message: "STANDBY: Regelwert={{(grid_reg | round(1))}}W, aber SOC zu niedrig (SOC={{ soc }}% <= Min={{ min_soc }}%)"
+
+          # SOC < Max UND Solarueberschuss? -> CHARGE
+          - if:
+              - condition: template
+                value_template: >
+                  {{ (soc | float(50)) < (max_soc | float(95))
+                     and (grid_reg | float(0)) < (-1 * ((min_charge_power | float(0)) + (deadband | float(0)))) }}
+            then:
+              - service: select.select_option
+                target:
+                  entity_id: !input power_mode
+                data:
+                  option: charge
+              - service: number.set_value
+                target:
+                  entity_id: !input power_limit
+                data:
+                  value: !input min_charge_power
+              - service: input_select.select_option
+                target:
+                  entity_id: !input helper_state
+                data:
+                  option: CHARGE
+              - service: input_datetime.set_datetime
+                target:
+                  entity_id: !input helper_since
+                data:
+                  datetime: "{{ now().strftime('%Y-%m-%d %H:%M:%S') }}"
+              - if:
+                  - condition: template
+                    value_template: "{{ _debug_enabled }}"
+                then:
+                  - service: logbook.log
+                    data:
+                      name: SOLIX
+                      message: >
+                        STANDBY -> CHARGE (SOC={{ soc }}% < Max={{ max_soc }}% | Regelwert={{ grid_reg | round(1) }}W)
+              - stop: "Ladung gestartet"
+
+          # Bleibe im STANDBY
+          - if:
+              - condition: template
+                value_template: "{{ (power | float(0)) != 0 }}"
+            then:
+              - service: number.set_value
+                target:
+                  entity_id: !input power_limit
+                data:
+                  value: 0
+          - if:
+              - condition: template
+                value_template: "{{ _debug_enabled }}"
+            then:
+              - service: logbook.log
+                data:
+                  name: SOLIX
+                  message: >
+                    STANDBY (SOC={{ soc }}% | Regelwert={{ grid_reg | round(1) }}W |
+                    Anker={{ states('sensor.anker_solix_solarbank_max_ac_294_geratestatus') }})
+          - stop: "Standby"
 
     # ==========================================================
     # DEFAULT: Failsafe bei unbekanntem Zustand
@@ -917,10 +1199,17 @@ action:
     default:
       - if:
           - condition: template
-            value_template: "{{ is_state(_helper_debug, 'on') }}"
+            value_template: "{{ _debug_enabled }}"
         then:
           - service: logbook.log
             data:
               name: SOLIX
               message: "Unbekannter Zustand: {{ states(_helper_state) }}"
-# Ende Blueprint Anker Solix Zero Feed-In Controller v3.1.0
+Powered by Gitea
+Version: 1.23.7 Seite:
+221ms
+Template:
+38ms
+Lizenzen
+API
+Powered by TurnKey Linux.
